@@ -1,0 +1,66 @@
+from ayx import Alteryx
+import pandas as pd
+import re
+
+df = Alteryx.read("#1")
+
+# Accept your existing capitalization of Objectkey.
+fields = {c.lower(): c for c in df.columns}
+key_col = fields["objectkey"]
+sql_col = fields["object_code"]
+
+# Recognize ordinary and quoted SQL identifiers.
+identifier = r'(?:\[(?:[^\]]|\]\])+\]|"(?:[^"]|"")+"|`[^`]+`|[A-Za-z_][\w$#]*)'
+qualified = identifier + r'(?:\s*\.\s*' + identifier + r'){0,3}'
+
+pattern = re.compile(
+    r'\b(FROM|JOIN)\s+(' + qualified + r')',
+    re.IGNORECASE
+)
+
+# Mask common strings and comments before scanning.
+mask = re.compile(
+    r"'(?:''|[^'])*'|--[^\r\n]*|/\*[\s\S]*?\*/"
+)
+
+rows = []
+
+for _, row in df.iterrows():
+    sql = row[sql_col]
+    if pd.isna(sql):
+        continue
+
+    cleaned = mask.sub(" ", str(sql))
+    seen = set()
+
+    for match in pattern.finditer(cleaned):
+        reference = match.group(2).strip()
+
+        # Table-valued functions require separate handling.
+        if cleaned[match.end():].lstrip().startswith("("):
+            continue
+
+        if reference in seen:
+            continue
+        seen.add(reference)
+
+        rows.append({
+            "TargetKey": str(row[key_col]),
+            "ReferenceText": reference,
+            "Clause": match.group(1).upper(),
+            "Environment": row.get("Environment", ""),
+            "Source": row.get("Source", ""),
+            "Catalog": row.get("Catalog", ""),
+            "Status": "Candidate - needs resolution"
+        })
+
+columns = [
+    "TargetKey", "ReferenceText", "Clause",
+    "Environment", "Source", "Catalog", "Status"
+]
+
+out = pd.DataFrame(rows, columns=columns).fillna("").astype(str)
+Alteryx.write(out, 1)
+
+print("Objects scanned:", len(df))
+print("Reference candidates extracted:", len(out))
